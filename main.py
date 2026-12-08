@@ -74,9 +74,10 @@ def _swar_capacity(items, cap, total_value):
     dp = 0
     for w, v in items:
         cand = (dp + v * ones) >> (w * bits)
-        m = ((cand + hi) - dp) & hi
+        diff = (cand + hi) - dp
+        m = diff & hi
         sel = m - (m >> (bits - 1))
-        dp += ((cand + hi) - dp) & sel
+        dp += diff & sel
     return dp & ((1 << bits) - 1)
 
 
@@ -118,9 +119,10 @@ def _swar_value(items, cap, total_value):
             fill = cap_row & ((1 << (v * bits)) - 1)
             low_fill[v] = fill
         cand = (((dp + w * ones) << (v * bits)) | fill) & full
-        m = ((dp + hi) - cand) & hi
+        diff = (dp + hi) - cand
+        m = diff & hi
         sel = m - (m >> (bits - 1))
-        dp -= ((dp + hi) - cand) & sel
+        dp -= diff & sel
     # Largest value whose least weight fits: scan lanes from the top.
     raw = dp.to_bytes((total_value + 1) * (bits // 8), "little")
     step = bits // 8
