@@ -60,18 +60,24 @@ def _lane_consts(lanes, bits):
 
 
 def _swar_capacity(items, cap, total_value):
-    """DP over capacities: lane c = best value with weight <= c."""
+    """DP over capacities: the lane for capacity c sits at bit
+    (cap - c) * bits (reversed), so taking an item is a right shift
+    and overflow past capacity cap falls off the bottom instead of
+    needing a mask.  Lane c holds the best value with weight <= c.
+    The update adds the positive part of (cand - dp) lane by lane:
+    m marks lanes where cand >= dp, sel expands the mark to the low
+    bits, and ((cand + hi) - dp) & sel is cand - dp in marked lanes
+    and 0 elsewhere (the guard bit keeps every lane subtraction
+    borrow-free)."""
     bits = total_value.bit_length() + 1
-    ones, hi, full = _lane_consts(cap + 1, bits)
+    ones, hi, _full = _lane_consts(cap + 1, bits)
     dp = 0
     for w, v in items:
-        # Add before shifting, so lanes below w stay 0 instead of
-        # picking up the broadcast v.
-        cand = ((dp + v * ones) << (w * bits)) & full
-        d = ((dp | hi) - cand) & hi
-        sel = d - (d >> (bits - 1))
-        dp = cand ^ ((dp ^ cand) & sel)
-    return (dp >> (cap * bits)) & ((1 << bits) - 1)
+        cand = (dp + v * ones) >> (w * bits)
+        m = ((cand + hi) - dp) & hi
+        sel = m - (m >> (bits - 1))
+        dp += ((cand + hi) - dp) & sel
+    return dp & ((1 << bits) - 1)
 
 
 def _swar_value(items, cap, total_value):
@@ -94,19 +100,18 @@ def _swar_value(items, cap, total_value):
     for w, v in items:
         # Lanes below v have no predecessor; fill them with the
         # sentinel so the lane-wise min never picks a phantom 0.
+        # dp lanes never exceed the sentinel (they start at or below
+        # it and only move down), so cand = dp + w stays below the
+        # guard bit and no separate capping step is needed.  The
+        # update subtracts the positive part of (dp - cand).
         fill = low_fill.get(v)
         if fill is None:
             fill = cap_row & ((1 << (v * bits)) - 1)
             low_fill[v] = fill
         cand = (((dp + w * ones) << (v * bits)) | fill) & full
-        d = ((cand | hi) - dp) & hi
-        sel = d - (d >> (bits - 1))
-        dp = cand ^ ((dp ^ cand) & sel)
-        # Cap lanes back to the sentinel so the next add cannot
-        # reach the guard bit.
-        d = ((cap_row | hi) - dp) & hi
-        sel = d - (d >> (bits - 1))
-        dp = cap_row ^ ((dp ^ cap_row) & sel)
+        m = ((dp + hi) - cand) & hi
+        sel = m - (m >> (bits - 1))
+        dp -= ((dp + hi) - cand) & sel
     # Largest value whose least weight fits: scan lanes from the top.
     raw = dp.to_bytes((total_value + 1) * (bits // 8), "little")
     step = bits // 8
@@ -116,7 +121,7 @@ def _swar_value(items, cap, total_value):
     return 0
 
 
-def _frontier(items, cap, limit=6000):
+def _frontier(items, cap, limit=2500):
     """Pareto frontier of packed (weight, value) pairs, weight
     ascending and value strictly increasing.  Returns None if the
     frontier outgrows `limit` (caller falls back to MITM)."""
@@ -150,16 +155,17 @@ def _meet_in_middle(items, cap):
     right.sort()
     vals = [x & _VMASK for x in right]
     prefix_max = list(accumulate(vals, max))
-    keep = [x for x, val, prev in zip(right, vals, [-1] + prefix_max)
-            if val > prev]
-    weights = [x >> _SHIFT for x in keep]
-    values = [x & _VMASK for x in keep]
-    best = max(
-        (x & _VMASK) + values[bisect_right(weights, cap - (x >> _SHIFT)) - 1]
-        for x in subsets(items[:half])
-        if (x >> _SHIFT) <= cap
-    )
-    return best
+    if prefix_max != vals:
+        right = [x for x, val, prev in zip(right, vals, [-1] + prefix_max)
+                 if val > prev]
+    weights = [x >> _SHIFT for x in right]
+    values = [x & _VMASK for x in right]
+    left = subsets(items[:half])
+    left_w = [x >> _SHIFT for x in left if (x >> _SHIFT) <= cap]
+    left_v = [x & _VMASK for x in left if (x >> _SHIFT) <= cap]
+    br = bisect_right
+    return max([va + values[br(weights, cap - wa) - 1]
+                for wa, va in zip(left_w, left_v)])
 
 
 def _reduce_by_weight(items, cap):
@@ -207,6 +213,13 @@ def solve_case(weights, values, cap):
     cap_cost = n * (cap + 1) * (total_value.bit_length() + 1)
     val_cost = n * (total_value + 1) * (cap.bit_length() + 8)
     if n <= 34 and min(cap_cost, val_cost) > 4_000_000:
+        # Near-equal value densities make almost every subset
+        # Pareto-optimal, so the frontier explodes; go straight to
+        # meet-in-the-middle there.  (Float densities only pick the
+        # method; the answer stays exact either way.)
+        densities = [v / w for w, v in items]
+        if n >= 22 and max(densities) < 3.0 * min(densities):
+            return _meet_in_middle(items, cap)
         answer = _frontier(items, cap)
         if answer is None:
             answer = _meet_in_middle(items, cap)
