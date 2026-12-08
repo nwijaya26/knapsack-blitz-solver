@@ -17,15 +17,15 @@ Method per case, chosen by estimated cost:
 
 Lane arithmetic: lanes are B bits wide and every stored lane value
 stays below 2**(B-1), so the top bit of each lane is a guard bit.
-For lane-wise max(a, b): d = ((a | HI) - b) & HI has the guard bit
-set exactly in lanes where a >= b (no borrow can cross a lane,
-because a|HI >= 2**(B-1) > b in every lane).  sel = d - (d >> (B-1))
-expands that to all low bits set in those lanes, and
-b ^ ((a ^ b) & sel) picks a there and b elsewhere.  Lane-wise min
-is the same with the operands swapped.  Adding a broadcast constant
-v*ONES to a shifted row adds v in every lane with no cross-lane
-carry as long as each lane sum stays below 2**B, which the choice
-of B guarantees.
+Lane-wise max adds the positive part of (cand - dp): the guard bit
+of ((cand + HI) - dp) is set exactly in lanes where cand >= dp (no
+borrow can cross a lane, because each lane of cand + HI - dp lies
+in [1, 2**B)), expanding that mark to the low bits gives a select
+mask, and ((cand + HI) - dp) & mask is cand - dp in marked lanes
+and 0 elsewhere.  Lane-wise min subtracts the positive part of
+(dp - cand) the same way.  Adding a broadcast constant v*ONES to a
+row adds v in every lane with no cross-lane carry as long as each
+lane sum stays below 2**B, which the choice of B guarantees.
 """
 
 import os
@@ -88,6 +88,15 @@ def _swar_value(items, cap, total_value):
     for w, _v in items:
         if w > max_w:
             max_w = w
+    # Lane trim: at most k items fit, where k is how many of the
+    # lightest items fit, so no answer exceeds the sum of the k
+    # largest values.  Lanes above that bound are never needed.
+    if len(items) >= 50:
+        lightest = sorted(w for w, _v in items)
+        k = bisect_right(list(accumulate(lightest)), cap)
+        if k < len(items):
+            largest = sorted((v for _w, v in items), reverse=True)
+            total_value = min(total_value, sum(largest[:k]))
     # Need sentinel = 2**(bits-1) - 1 - max_w > cap, and bits a
     # multiple of 8 so lanes can be read back from the byte string.
     bits = (cap + max_w + 1).bit_length() + 1
